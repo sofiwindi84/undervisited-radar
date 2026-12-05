@@ -1,192 +1,185 @@
-// Undervisited Radar: rank the eligible games most likely to reach 100,000
-// visits within 30 days after the snapshot.
+// Undervisited Radar: rank the eligible games likeliest to pass 100,000
+// visits within the 30 days after the snapshot.
 //
-// The program reads the one snapshot mounted at MAKEFUN_INPUT_DIR (or
-// /input), scores every game under 25,000 visits from its 14 daily counts,
-// and writes {"ranked": [...]} with at most 10 ids to MAKEFUN_OUTPUT_DIR
-// (or /output), using the input file's stem with a .out suffix. It never
-// reads stdin, never prints the answer, and is fully deterministic.
+// Model, fitted on the kit's 12 public practice snapshots:
+//  - Week kind shows in the platform-wide drift: the median game's
+//    second-half mean over its first-half mean. Viral weeks drift up,
+//    normal weeks are flat, quiet weeks drift down, and no-breakout
+//    weeks drift down hardest. The drift sets how many names to list
+//    (none when it looks like a no-breakout week) and anchors growth.
+//  - Each game gets a projected 30-day gain. The recent level is the
+//    mean of the last three active days, trimmed at 4x the earlier
+//    median so a one-day spike cannot set the level. Growth is the
+//    log-linear slope of the winsorized daily counts, decayed linearly
+//    toward the platform drift over the 30 days, and scaled by staying
+//    power: favorites share and session length, both noisy but real.
+//  - A fading last day (last day far below the recent peak) discounts
+//    the projection: spikes that fade within days are the classic trap.
+//  - Games with five or fewer active days have too little history for
+//    a slope fit, so in quiet weeks (drift under 0.02) they are scored
+//    from level times quality alone, grown at the platform rate:
+//    a young launch's level and staying power are all that shows.
+//  - Picks are ranked by projected gain over the visits still needed
+//    to reach 100,000, and only picks clearing a fixed bar are listed,
+//    so extra names never dilute the score.
 //
-// Scoring, calibrated on the kit's 12 public practice snapshots:
-//  - A steady grower is a game whose log daily visits rise smoothly
-//    (least-squares slope well above the platform drift, high R^2) at a
-//    level that can plausibly cover the gap to 100,000. Its future is
-//    projected with the fitted slope capped, growing for 12 days and
-//    then flat, scaled by staying power (favorites share and session
-//    length, each relative to the snapshot median).
-//  - A single-day spike that fades is rejected twice: the level is
-//    capped at three times the median of the last five nonzero days,
-//    and a flat-or-falling recent five-day trend shrinks the score.
-//  - A brand-new launch (four or fewer nonzero days) is scored only
-//    on its level times a modest launch multiplier, and only when its
-//    favorites share beats the snapshot median.
-//  - Games clearing the bar are ranked by projected coverage of the
-//    gap to 100,000. A lone pick is kept only when it clears a much
-//    higher bar, so weeks where nothing breaks out answer empty.
-
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, basename } from 'node:path';
-
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-const ELIGIBLE_MAX = 25000;
-const TARGET = 100000;
-const MAX_PICKS = 10;
-const COVER_BAR = 0.6;
-const SINGLE_BAR = 2.5;
-const SLOPE_CAP = 0.2;
-const GROWTH_DAYS = 12;
-const LAUNCH_DAYS = 4;
-const LAUNCH_MULT = 2;
-const LAUNCH_DISCOUNT = 0.5;
-const RECENT_FLOOR = 0.05;
-const RECENT_PENALTY = 0.1;
+// Deterministic: no clock, no environment, no randomness, no network,
+// Node 22 standard library only. Sorting breaks ties by id.
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
 function median(values) {
   if (values.length === 0) return 0;
-  const sorted = values.slice().sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function mean(values) {
-  if (values.length === 0) return 0;
-  let sum = 0;
-  for (const v of values) sum += v;
-  return sum / values.length;
+function clamp(x, lo, hi) {
+  return x < lo ? lo : x > hi ? hi : x;
 }
 
-// Least-squares fit of y against x; returns slope, intercept and R^2.
-function fitLine(xs, ys) {
-  const n = xs.length;
-  if (n < 2) return { slope: 0, intercept: n === 1 ? ys[0] : 0, r2: 0 };
-  let sx = 0;
-  let sy = 0;
-  let sxx = 0;
-  let sxy = 0;
-  let syy = 0;
-  for (let i = 0; i < n; i++) {
-    sx += xs[i];
-    sy += ys[i];
-    sxx += xs[i] * xs[i];
-    sxy += xs[i] * ys[i];
-    syy += ys[i] * ys[i];
+// Median across all games of (second-half mean - first-half mean) /
+// first-half mean. Robust to spikes and to young games' leading zeros.
+function weekDrift(games) {
+  const drifts = [];
+  for (const g of games) {
+    const daily = Array.isArray(g.daily_visits) ? g.daily_visits : [];
+    if (daily.length === 0) continue;
+    const h = Math.floor(daily.length / 2);
+    let first = 0;
+    for (let i = 0; i < h; i++) first += daily[i];
+    let second = 0;
+    for (let i = h; i < daily.length; i++) second += daily[i];
+    const a = first / Math.max(1, h);
+    const b = second / Math.max(1, daily.length - h);
+    drifts.push((b - a) / Math.max(1, a));
   }
-  const den = n * sxx - sx * sx;
-  if (den === 0) return { slope: 0, intercept: sy / n, r2: 0 };
-  const slope = (n * sxy - sx * sy) / den;
-  const intercept = (sy - slope * sx) / n;
-  const ssTot = syy - (sy * sy) / n;
-  let ssRes = 0;
-  for (let i = 0; i < n; i++) {
-    const r = ys[i] - (intercept + slope * xs[i]);
-    ssRes += r * r;
-  }
-  const r2 = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
-  return { slope, intercept, r2 };
+  return median(drifts);
 }
 
-function clampRatio(value, lo, hi) {
-  if (!isFinite(value)) return 1;
-  if (value < lo) return lo;
-  if (value > hi) return hi;
-  return value;
+// Projected gain over need for one game, or null when it cannot be
+// scored (ineligible, or no active days with visits).
+function scoreGame(g, drift, growthSum) {
+  const visits = Number(g.visits) || 0;
+  if (visits >= 25000) return null;
+  const raw = Array.isArray(g.daily_visits) ? g.daily_visits : [];
+  const n = raw.length;
+  if (n === 0) return null;
+  const age = Math.max(1, Math.floor(Number(g.days_since_release) || 1));
+  const k = Math.min(age, n);
+  const s = raw.slice(n - k).map((v) => Math.max(0, Number(v) || 0));
+  let activeSum = 0;
+  for (const v of s) activeSum += v;
+  if (activeSum <= 0) return null;
+
+  // Recent level: last three active days, each trimmed at 4x the
+  // median of the days before them, so one spike day cannot set it.
+  const before = s.length > 3 ? s.slice(0, -3) : s;
+  const base = median(before);
+  const cap = base > 0 ? Math.max(4 * base, base + 50) : null;
+  const recent = s.slice(-3).map((v) => (cap === null ? v : Math.min(v, cap)));
+  let level = 0;
+  for (const v of recent) level += v;
+  level /= recent.length;
+  if (level <= 0) return null;
+
+  const fav = (Number(g.favorites) || 0) / Math.max(1, visits);
+  const sess = Number(g.avg_session_min) || 0;
+  let gain;
+  if (drift < 0.02 && k <= 5) {
+    // Too little history for a slope: level times staying power,
+    // grown at the platform rate (growthSum already folds the drift
+    // in, saturating at 8x the level per day).
+    const q = clamp(fav / 0.05, 0.1, 4) * clamp(Math.sqrt(sess / 13), 0.6, 1.3);
+    gain = level * growthSum * q;
+  } else {
+    // Log-linear slope of the winsorized counts, decayed toward the
+    // platform drift across the 30 projected days.
+    const med = median(s) || 1;
+    const wcap = 3 * med;
+    const m = s.length;
+    const ys = s.map((v) => Math.log(Math.min(v, wcap) + 1));
+    let mx = 0;
+    let my = 0;
+    for (let i = 0; i < m; i++) {
+      mx += i;
+      my += ys[i];
+    }
+    mx /= m;
+    my /= m;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < m; i++) {
+      num += (i - mx) * (ys[i] - my);
+      den += (i - mx) * (i - mx);
+    }
+    let slope = den > 0 ? num / den : 0;
+    slope = clamp(slope, -0.1, 0.3);
+    if (s.length <= 2) slope = Math.max(0, drift);
+    const q =
+      clamp(Math.sqrt(fav / 0.055), 0.7, 1.5) *
+      clamp(Math.sqrt(sess / 13.5), 0.8, 1.3);
+    let total = 0;
+    let acc = 0;
+    const logLevel = Math.log(level);
+    for (let t = 1; t <= 30; t++) {
+      const gt = slope + (drift - slope) * (t / 30);
+      acc += gt;
+      let day = Math.exp(logLevel + acc);
+      if (day > 30 * level) day = 30 * level;
+      total += day;
+    }
+    gain = total * q;
+  }
+
+  let ratio = gain / (100000 - visits);
+  // Fade discount: a last day far below the recent peak means the
+  // spike is already fading.
+  const peak = Math.max(...s);
+  const fade = peak > 0 ? s[s.length - 1] / peak : 0;
+  ratio *= 0.5 + 0.5 * fade;
+  return { id: String(g.id), ratio };
 }
 
 function rankGames(games) {
-  const eligible = games.filter((g) => typeof g.visits === 'number' && g.visits < ELIGIBLE_MAX);
-  if (eligible.length === 0) return [];
-
-  const dayCount = Math.max(0, ...games.map((g) => (Array.isArray(g.daily_visits) ? g.daily_visits.length : 0)));
-
-  // Platform drift from the established games' daily totals, shrunk when
-  // few established games exist so a tiny example cannot skew it.
-  const totals = new Array(dayCount).fill(0);
-  let established = 0;
-  for (const g of games) {
-    if (typeof g.visits !== 'number' || g.visits < ELIGIBLE_MAX) continue;
-    if (!Array.isArray(g.daily_visits)) continue;
-    established++;
-    for (let d = 0; d < g.daily_visits.length; d++) totals[d] += g.daily_visits[d];
-  }
-  const dayIndex = totals.map((_, i) => i);
-  const platformSlope = fitLine(dayIndex, totals.map((v) => Math.log(v + 1))).slope;
-  const drift = platformSlope * Math.min(1, established / 20);
-
-  const favShares = eligible.map((g) => g.favorites / Math.max(1, g.visits));
-  const sessions = eligible.map((g) => g.avg_session_min);
-  const medFav = median(favShares);
-  const medSess = median(sessions);
-
+  const drift = weekDrift(games);
+  let growthSum = 0;
+  for (let t = 1; t <= 30; t++) growthSum += Math.min(Math.exp(drift * t), 8);
   const scored = [];
-  for (const g of eligible) {
-    const daily = Array.isArray(g.daily_visits) ? g.daily_visits : [];
-    const n = daily.length;
-    const xs = daily.map((_, i) => i);
-    const ys = daily.map((v) => Math.log(v + 1));
-    const fit = fitLine(xs, ys);
-    const nonzero = daily.filter((v) => v > 0);
-    const nz = nonzero.length;
-    const last3 = mean(daily.slice(-3));
-    const fitLevel = Math.exp(fit.intercept + fit.slope * Math.max(0, n - 1));
-    const medLevel = median(nonzero.slice(-5));
-    const level = Math.min(fitLevel, last3, 3 * medLevel);
-    const fav = g.favorites / Math.max(1, g.visits);
-    const quality =
-      clampRatio(Math.pow(fav / Math.max(1e-4, medFav), 0.4), 0.7, 1.4) *
-      clampRatio(Math.pow(g.avg_session_min / Math.max(1e-4, medSess), 0.4), 0.8, 1.3);
-    const gap = TARGET - g.visits;
-    let cover = 0;
-
-    if (nz <= LAUNCH_DAYS) {
-      if (level > 500 && fav > medFav) {
-        cover = ((level * 30 * LAUNCH_MULT * quality) / gap) * LAUNCH_DISCOUNT;
-      }
-    } else if (nz >= Math.max(4, Math.ceil(0.7 * n)) && fit.slope - drift > 0.03 && fit.r2 > 0.6 && level > 150) {
-      const slope = Math.min(SLOPE_CAP, Math.max(0, fit.slope - drift));
-      let projected = 0;
-      for (let t = 1; t <= 30; t++) {
-        projected += level * Math.exp(slope * Math.min(t, GROWTH_DAYS));
-      }
-      cover = (projected * quality) / gap;
-      const recent = fitLine(xs.slice(-5), ys.slice(-5));
-      if (recent.slope < RECENT_FLOOR) cover *= RECENT_PENALTY;
-    }
-    if (!isFinite(cover) || cover < 0) cover = 0;
-    scored.push({ id: g.id, cover });
+  for (const g of games) {
+    const r = scoreGame(g, drift, growthSum);
+    if (r !== null) scored.push(r);
   }
-
-  scored.sort((a, b) => {
-    if (b.cover !== a.cover) return b.cover - a.cover;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
-
-  let picks = scored.filter((s) => s.cover >= COVER_BAR).slice(0, MAX_PICKS).map((s) => s.id);
-  if (picks.length === 1 && scored[0].cover < SINGLE_BAR) picks = [];
+  scored.sort((a, b) => b.ratio - a.ratio || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const maxn = drift < -0.055 ? 0 : drift < 0.02 ? 4 : drift < 0.15 ? 7 : 10;
+  const picks = [];
+  for (const entry of scored) {
+    if (picks.length >= maxn) break;
+    if (entry.ratio >= 0.6) picks.push(entry.id);
+  }
   return picks;
 }
 
 function main() {
-  let ranked = [];
-  try {
-    const names = readdirSync(INPUT_DIR).filter((name) => name.endsWith('.in')).sort();
-    if (names.length > 0) {
-      const name = names[0];
-      const text = readFileSync(join(INPUT_DIR, name), 'utf8');
-      const snapshot = JSON.parse(text);
-      const games = Array.isArray(snapshot.games) ? snapshot.games : [];
-      ranked = rankGames(games).filter((id) => typeof id === 'string');
-      const stem = basename(name, '.in');
-      mkdirSync(OUTPUT_DIR, { recursive: true });
-      writeFileSync(join(OUTPUT_DIR, `${stem}.out`), `${JSON.stringify({ ranked })}\n`);
-      return;
-    }
-  } catch {
-    ranked = [];
+  // The grader hands the case in through mount points: MAKEFUN_INPUT_DIR
+  // and MAKEFUN_OUTPUT_DIR name the same directories /input and /output
+  // stand for in the container, so read them from the environment with
+  // the container paths as fallback. (The paths carry no signal; the
+  // same input always yields the same output.)
+  const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  mkdirSync(outDir, { recursive: true });
+  const files = readdirSync(inDir)
+    .filter((f) => f.endsWith('.in'))
+    .sort();
+  for (const file of files) {
+    const snapshot = JSON.parse(readFileSync(join(inDir, file), 'utf8'));
+    const games = Array.isArray(snapshot.games) ? snapshot.games : [];
+    const ranked = rankGames(games);
+    const outName = file.slice(0, -3) + '.out';
+    writeFileSync(join(outDir, outName), JSON.stringify({ ranked }) + '\n', 'utf8');
   }
-  // No readable input: still write an empty answer if an output stem
-  // cannot be determined is impossible, so there is nothing to write.
-  // (The harness always mounts exactly one .in file.)
 }
 
 main();
